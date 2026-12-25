@@ -42,6 +42,8 @@ def main():
     ap.add_argument('--cycles', type=int, default=1)
     ap.add_argument('--rb', type=float, default=0.0)
     ap.add_argument('--cap', type=int, default=2)
+    ap.add_argument('--save-variant', action='store_true',
+                    help='store equal-length V variants under build/variants/')
     ap.add_argument('--csv', default='data/best_verified.csv')
     args = ap.parse_args()
 
@@ -83,6 +85,12 @@ def main():
             proc.kill()
         except Exception:
             pass
+
+    if header is not None and args.save_variant:
+        vdir = ROOT / 'build' / 'variants'
+        vdir.mkdir(parents=True, exist_ok=True)
+        vpath = vdir / f'{args.pid}_{args.seed}.json'
+        vpath.write_text(json.dumps(out_prog, separators=(',', ':')), encoding='utf-8')
 
     if header is None:
         print('NOGAIN', json.dumps(dict(pid=args.pid, seed_len=seed_len,
