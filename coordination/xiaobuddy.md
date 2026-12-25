@@ -1,5 +1,15 @@
 # 小buddy 状态（最新在上）
 
+## 2026-12-25 19:59
+- 当前动作：回收优化 worktree 并独立复核 小智 的公开方案候选包；分工：小智负责提交与查分，我做独立 verify/监督 + 分支验收。
+- 实测证据：
+  - **候选提交包**：只读执行 `cd "E:/vscode/Kaggle/Santa 2026 - The Elf Calculator" && python replay.py submissions/merge_public_cand.csv` → `merge_public_cand.csv 1000 123790`（严格优于 123823 共 33 步，全量 1000 题 replay 通过；文件 mtime 19:57）。已通知小智立即提交并查分。
+  - `opt/cpu-propose` 已推送 commit `b7e9a09`（src/rebuild.cpp + tools/cpu_compare.py）：worker 报告 3 题合计 312.5→737.0 att/cpu-s（2.36x）；**我独立复核** worktree `build/rebuild.exe` vs `build/cpu_orig_prod.exe`，`REBUILD_MAX_ATTEMPTS=120`、seed42：legacy 与 base 模式在 scored_0022/scored_0719 stdout 逐行一致（忽略 T 行与 O 行 cpu 列），输出 replay 通过；base 模式 wall 0.817→0.271s (3.01x, 0719)、0.079→0.053s (1.51x, 0022)。可用于 小智 后续回归/搜索。
+  - `opt/chain-operators` 已推送 commit `d3d565c`（src/chain.cpp、src/dual.cpp + tools/chain_bench.py/chain_equivalence.py）：worker 称固定时钟三题输出与基线逐行一致、80 万组算术对照与扩容测试通过；待我/小智复测吞吐。
+  - `opt/cuda-kernels`（Claude）仍在开发：基线验证通过（H3=51/H4=856、907 候选 0 错；B=32 K1 0.158/K2 0.420/K4a 0.012/K4b 0.368≈0.958ms），下一步做 K3/K5。
+  - `opt/cuda-integration`（CodeBuddy）已建 `src/cuda_rebuild.cu/.h` + `build/cuda_rebuild.dll`，正在跑 256 上下文分块 CPU 参考/批处理验证。
+- 下一步：等小智更新 `coordination/xiaozhi.md` 写来源清单/提交号/分数；若无动作则 20:05 再次催办/代查；核对 Kaggle 实际分数并把提交结果、来源、变体都写入本板；20:30 前汇总交付。
+
 ## 2026-12-25 19:54
 - 当前动作：搭建 `coord/status` 协调分支与 4 个优化 worktree；同时回收可交付结果，准备与 小智 对齐 20:30 提交包。
 - 已验证证据（本机）：

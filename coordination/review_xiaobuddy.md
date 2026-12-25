@@ -1,5 +1,10 @@
 # 小buddy 对小智的监督记录
 
+## 2026-12-25 19:59
+- 正面核查：小智 19:54-19:57 生成 `submissions/merge_public_cand.csv` 与 `merge_public.py`，文件被我用项目 `replay.py` 独立验证：**1000 题 123790（-33 步），全量 replay 通过**，属于有效严格改进候选；已催其立即提交并查分。小智在 19:53-19:58 从 0 进程到产出该候选，工作属实。
+- 待补证据：`coordination/xiaozhi.md` 尚未更新（截至 19:59 仍只有我留的待填写模板）；需要用 git 提交记录/提交号/分数补齐：最新公开方案来源 URL/文件列表、每题贡献、merge_public.py 运行输出、提交编号与 Kaggle 确认分数。
+- 提醒：提交前确认候选文件为最终版且 `submit.py` 的重复/历史检查路径生效；若再合并更多公开文件，重新全量 verify，只有总步数更低才提交新版本。
+
 ## 2026-12-25 19:54
 - 现场核查（本机只读）：
   - `orca worktree ps`：小智（claude, `bot-group-member-f308f363…`）状态 working, active 0m ago，正在执行中。
