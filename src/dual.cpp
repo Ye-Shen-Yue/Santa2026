@@ -7,15 +7,45 @@
 using Program = vector<array<int, 4>>;
 using Wide = unsigned __int128;
 
-// Every result of x op a. Reading a result y as "y = x op a" gives the
-// forward step x = y (inverse op) a, which is how the chains below are built.
+// For a positive divisor d = odd * 2^shift, an exact quotient is
+// recoverable modulo 2^64. Verify the full product to reject nonmultiples.
+struct Divisor {
+    u64 inv;
+    int shift;
+    explicit Divisor(u64 d) : shift(countr_zero(d)) {
+        u64 odd = d >> shift;
+        inv = (3 * odd) ^ 2; // five correct bits
+        for (int i = 0; i < 4; ++i) inv *= 2 - odd * inv;
+    }
+    u64 quotient(u64 x, u64 d) const {
+        u64 q = rotr(x * inv, shift);
+        return Wide(q) * d == x ? q : 0;
+    }
+};
+
+// Preserve callback order, including duplicates, since each costs budget.
 template<class F> inline void ops(u64 x, u64 a, u64 limit, F visit) {
     if (x != a) visit(x > a ? x - a : a - x);
-    if (x + a <= limit) visit(x + a);
+    if (x <= limit - a) visit(x + a);
     if (a > 1 && x > 1 && Wide(x) * a <= limit) visit(x * a);
-    if (x > a && a > 1 && x % a == 0) visit(x / a);
-    if (a > x && x > 1 && a % x == 0) visit(a / x);
+    if (a > 1 && a <= x / 2 && x % a == 0) visit(x / a);
+    if (x > 1 && x <= a / 2 && a % x == 0) visit(a / x);
 }
+
+struct Operand {
+    u64 value, mulLimit;
+    Divisor divisor;
+    Operand(u64 a, u64 limit) : value(a), mulLimit(limit / a), divisor(a) {}
+
+    template<class F> void apply(u64 x, const Divisor& dx, u64 limit, F visit) const {
+        if (x != value) visit(x > value ? x - value : value - x);
+        if (x <= limit - value) visit(x + value);
+        if (value <= 1 || x <= 1) return;
+        if (x <= mulLimit) visit(x * value);
+        u64 q = x > value ? divisor.quotient(x, value) : dx.quotient(value, x);
+        if (q > 1) visit(q);
+    }
+};
 
 struct ValueSet {
     vector<u64> key;
@@ -39,25 +69,23 @@ struct ValueSet {
         return i;
     }
     inline bool has(u64 v) const { return epoch[at(v)] == cur; }
-    // Doubles the table at half load so probing can never run out of slots.
+    // Rehash at half load using the active mask, even after a smaller reset.
     void grow() {
         vector<u64> old;
-        for (size_t i = 0; i < key.size(); ++i) if (epoch[i] == cur) old.push_back(key[i]);
-        key.assign(key.size() * 2, 0);
-        epoch.assign(epoch.size() * 2, 0);
-        ++bits;
-        mask = (size_t(1) << bits) - 1;
-        cur = 0;
-        filled = 0;
+        old.reserve(filled);
+        for (size_t i = 0; i <= mask; ++i) if (epoch[i] == cur) old.push_back(key[i]);
+        reset(filled);
         for (u64 v : old) insert(v);
     }
-    inline void insert(u64 v) {
+    inline bool insert(u64 v) {
         size_t i = at(v);
         if (epoch[i] != cur) {
             key[i] = v;
             epoch[i] = cur;
-            if (++filled * 2 > key.size()) grow();
+            if (++filled * 2 > mask + 1) grow();
+            return true;
         }
+        return false;
     }
 };
 
@@ -71,10 +99,22 @@ struct Dual : Engine {
     vector<int> users[MV], mids, stack_, J, touched;
     int refc[MV] = {}, seenA[MV] = {}, stampA = 0;
     uint8_t inJ[MV] = {};
-    vector<u64> leaves, all, first, orphans;
+    vector<u64> leaves, first, orphans;
     vector<vector<u64>> comboValues;
     ValueSet pairs, extra, anewSet, seen;
-    vector<u64> anew;
+    vector<Operand> all;
+    // One bit per hash bucket. A miss excludes pairs, extra and anewSet.
+    static constexpr int FILTER_BITS = 17;
+    using Filter = array<u64, 1 << (FILTER_BITS - 6)>;
+    Filter baseFilter, extraFilter;
+    static void markValue(Filter& filter, u64 v) {
+        size_t bit = hsh(v) >> (64 - FILTER_BITS);
+        filter[bit >> 6] |= 1ULL << (bit & 63);
+    }
+    bool possible(u64 v) const {
+        size_t bit = hsh(v) >> (64 - FILTER_BITS);
+        return ((baseFilter[bit >> 6] | extraFilter[bit >> 6]) >> (bit & 63)) & 1;
+    }
     size_t nBase = 0;
     ll budget = 0;
     int rootA = -1, rootB = -1;
@@ -191,10 +231,16 @@ struct Dual : Engine {
         for (int i = 0; i < nal; ++i)
             if (!inJ[al[i]] && !isOrphan[al[i]]) leaves.push_back(av[i]);
         nBase = leaves.size();
-        pairs.reset(size_t(nBase) * (nBase + 1) * 5 / 2 + 64);
+        all.clear();
+        all.reserve(nBase + 32);
+        for (u64 v : leaves) all.emplace_back(v, L);
+        baseFilter.fill(0);
+        pairs.reset(nBase * (nBase + 1) + 64);
         for (size_t i = 0; i < leaves.size(); ++i)
             for (size_t j = 0; j <= i; ++j)
-                ops(leaves[i], leaves[j], L, [&](u64 v) { if (look(v) < 0) pairs.insert(v); });
+                all[j].apply(leaves[i], all[i].divisor, L, [&](u64 v) {
+                    if (look(v) < 0 && pairs.insert(v)) markValue(baseFilter, v);
+                });
     }
 
     // Values that stay but whose scheduled derivation depends, directly or
@@ -211,6 +257,7 @@ struct Dual : Engine {
                 if (!inJ[w] && !isOrphan[w] && (inJ[sc.da[w]] || isOrphan[sc.da[w]] || inJ[sc.db[w]] || isOrphan[sc.db[w]])) {
                     isOrphan[w] = 1;
                     orphans.push_back(val[w]);
+                    if (orphans.size() > MAX_ORPHANS) return;
                     ++added;
                 }
             if (!added) return;
@@ -222,29 +269,27 @@ struct Dual : Engine {
 
     // Pairs that involve one of the values added so far.
     void setAnew(const vector<u64>& values) {
-        anew = values;
+        all.erase(all.begin() + nBase, all.end());
+        extraFilter.fill(0);
         anewSet.reset(64);
-        for (u64 v : values) anewSet.insert(v);
-        extra.reset(values.size() * (nBase + values.size()) * 5 + 64);
-        auto add = [&](u64 v) { if (look(v) < 0 && !anewSet.has(v)) extra.insert(v); };
-        for (size_t i = 0; i < values.size(); ++i) {
-            for (size_t j = 0; j < nBase; ++j) ops(values[i], leaves[j], L, add);
-            for (size_t j = 0; j <= i; ++j) ops(values[i], values[j], L, add);
+        for (u64 v : values) {
+            all.emplace_back(v, L);
+            anewSet.insert(v);
+            markValue(extraFilter, v);
         }
-        all = leaves;
-        all.insert(all.end(), values.begin(), values.end());
-    }
-    void clearAnew() {
-        anew.clear();
-        anewSet.reset(64);
-        extra.reset(64);
-        all = leaves;
+        extra.reset(values.size() * (nBase + values.size()) * 5 + 64);
+        auto add = [&](u64 v) {
+            if (look(v) < 0 && !anewSet.has(v) && extra.insert(v)) markValue(extraFilter, v);
+        };
+        for (size_t i = nBase; i < all.size(); ++i)
+            for (size_t j = 0; j <= i; ++j)
+                all[j].apply(all[i].value, all[i].divisor, L, add);
     }
 
     // Chains of the shape target = ((s op c) op b) op a, with y = z op b:
     // s is one step from a pair of available values, z and y are the new ones.
     void gen(u64 target, const vector<u64>& firstList, bool requireReuse, int cap, vector<Cand>& out) {
-        bool fresh = !anew.empty();
+        bool fresh = all.size() > nBase;
         int baseCount = (int)out.size();
         auto isNew = [&](u64 v) { return look(v) < 0 && !anewSet.has(v); };
         auto pairOK = [&](u64 v) { return pairs.has(v) || (fresh && extra.has(v)); };
@@ -252,41 +297,37 @@ struct Dual : Engine {
             sort(values.begin(), values.end());
             u64 h = 0;
             for (u64 v : values) h = (h ^ hsh(v)) * 0x100000001B3ULL;
-            size_t slot = seen.at(h);
-            if (seen.epoch[slot] == seen.cur) return;
-            seen.key[slot] = h;
-            seen.epoch[slot] = seen.cur;
+            if (!seen.insert(h)) return;
             out.push_back({move(values), 0, reuse, rng(1ULL << 62)});
         };
         auto room = [&]() { return (int)out.size() - baseCount < cap; };
         auto emit = [&](u64 z, u64 y, bool reuse) {
+            if (!possible(z)) return;
             if (pairOK(z)) add({z, y}, reuse);
             else if (anewSet.has(z)) add({y}, true);
         };
         auto level3 = [&](u64 y, bool fa) {
-            for (size_t bi = 0; bi < all.size() && budget > 0; ++bi) {
-                u64 b = all[bi];
+            Divisor dy(y);
+            for (size_t bi = requireReuse && !fa ? nBase : 0; bi < all.size() && budget > 0; ++bi) {
                 bool reuse = fa || bi >= nBase;
-                if (requireReuse && !reuse) continue;
-                ops(y, b, L, [&](u64 z) {
+                all[bi].apply(y, dy, L, [&](u64 z) {
                     if (--budget <= 0 || z == y) return;
                     emit(z, y, reuse);
                 });
             }
         };
         auto level4 = [&](u64 y, bool fa) {
+            Divisor dy(y);
             for (size_t bi = 0; bi < all.size() && budget > 0; ++bi) {
-                u64 b = all[bi];
                 bool fb = bi >= nBase;
-                ops(y, b, L, [&](u64 z) {
+                all[bi].apply(y, dy, L, [&](u64 z) {
                     if (budget <= 0 || z == y || !isNew(z)) return;
-                    for (size_t ci = 0; ci < all.size() && budget > 0; ++ci) {
-                        u64 c = all[ci];
+                    Divisor dz(z);
+                    for (size_t ci = requireReuse && !fa && !fb ? nBase : 0; ci < all.size() && budget > 0; ++ci) {
                         bool reuse = fa || fb || ci >= nBase;
-                        if (requireReuse && !reuse) continue;
-                        ops(z, c, L, [&](u64 s) {
+                        all[ci].apply(z, dz, L, [&](u64 s) {
                             if (--budget <= 0 || s == z || s == y) return;
-                            if (pairOK(s) || anewSet.has(s)) add({s, z, y}, reuse);
+                            if (possible(s) && (pairOK(s) || anewSet.has(s))) add({s, z, y}, reuse);
                         });
                     }
                 });
@@ -368,7 +409,7 @@ struct Dual : Engine {
         double start = now(), end = start + seconds;
         int stagnation = 0;
         vector<Cand> ac, step;
-        vector<u64> chain;
+        vector<u64> chain, extraFirst;
         vector<Combo> combos;
         while (now() < end) {
             if (!initSchedule()) throw runtime_error("invalid closure");
@@ -409,7 +450,8 @@ struct Dual : Engine {
             ++stPairs;
             stOrphans += (ll)orphans.size();
             buildLeaves();
-            clearAnew();
+            anewSet.reset(64);
+            extraFilter.fill(0);
             pickLeaves(48, first);
             ac.clear();
             gen(rootAv, first, false, CAP_A, ac);
@@ -422,7 +464,6 @@ struct Dual : Engine {
             auto stepRoot = [&](u64 target, bool requireReuse, int cap, bool rebuilt) -> int {
                 setAnew(avail);
                 first = avail;
-                vector<u64> extraFirst;
                 pickLeaves(4, extraFirst);
                 first.insert(first.end(), extraFirst.begin(), extraFirst.end());
                 step.clear();
@@ -448,7 +489,6 @@ struct Dual : Engine {
                 bool ok = true;
                 for (size_t oi = 0; ok && oi < orphans.size(); ++oi) ok = stepRoot(orphans[oi], false, 8, true) >= 0;
                 int second = ok ? stepRoot(rootBv, true, CAP_B, false) : -1;
-                clearAnew();
                 bool reuse = second > 0;
                 ok = second >= 0;
                 if (!ok || (int)chain.size() > D + GROW) continue;

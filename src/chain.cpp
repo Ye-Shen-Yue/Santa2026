@@ -9,15 +9,45 @@
 using Program = vector<array<int, 4>>;
 using Wide = unsigned __int128;
 
-// Every result of x op a. Reading a result y as "y = x op a" gives the
-// forward step x = y (inverse op) a, which is how the chains below are built.
+// For a positive divisor d = odd * 2^shift, an exact quotient is
+// recoverable modulo 2^64. Verify the full product to reject nonmultiples.
+struct Divisor {
+    u64 inv;
+    int shift;
+    explicit Divisor(u64 d) : shift(countr_zero(d)) {
+        u64 odd = d >> shift;
+        inv = (3 * odd) ^ 2; // five correct bits
+        for (int i = 0; i < 4; ++i) inv *= 2 - odd * inv;
+    }
+    u64 quotient(u64 x, u64 d) const {
+        u64 q = rotr(x * inv, shift);
+        return Wide(q) * d == x ? q : 0;
+    }
+};
+
+// Preserve callback order, including duplicates, since each costs budget.
 template<class F> inline void ops(u64 x, u64 a, u64 limit, F visit) {
     if (x != a) visit(x > a ? x - a : a - x);
-    if (x + a <= limit) visit(x + a);
+    if (x <= limit - a) visit(x + a);
     if (a > 1 && x > 1 && Wide(x) * a <= limit) visit(x * a);
-    if (x > a && a > 1 && x % a == 0) visit(x / a);
-    if (a > x && x > 1 && a % x == 0) visit(a / x);
+    if (a > 1 && a <= x / 2 && x % a == 0) visit(x / a);
+    if (x > 1 && x <= a / 2 && a % x == 0) visit(a / x);
 }
+
+struct Operand {
+    u64 value, mulLimit;
+    Divisor divisor;
+    Operand(u64 a, u64 limit) : value(a), mulLimit(limit / a), divisor(a) {}
+
+    template<class F> void apply(u64 x, const Divisor& dx, u64 limit, F visit) const {
+        if (x != value) visit(x > value ? x - value : value - x);
+        if (x <= limit - value) visit(x + value);
+        if (value <= 1 || x <= 1) return;
+        if (x <= mulLimit) visit(x * value);
+        u64 q = x > value ? divisor.quotient(x, value) : dx.quotient(value, x);
+        if (q > 1) visit(q);
+    }
+};
 
 struct ValueSet {
     vector<u64> key;
@@ -41,25 +71,23 @@ struct ValueSet {
         return i;
     }
     inline bool has(u64 v) const { return epoch[at(v)] == cur; }
-    // Doubles the table at half load so probing can never run out of slots.
+    // Rehash at half load using the active mask, even after a smaller reset.
     void grow() {
         vector<u64> old;
-        for (size_t i = 0; i < key.size(); ++i) if (epoch[i] == cur) old.push_back(key[i]);
-        key.assign(key.size() * 2, 0);
-        epoch.assign(epoch.size() * 2, 0);
-        ++bits;
-        mask = (size_t(1) << bits) - 1;
-        cur = 0;
-        filled = 0;
+        old.reserve(filled);
+        for (size_t i = 0; i <= mask; ++i) if (epoch[i] == cur) old.push_back(key[i]);
+        reset(filled);
         for (u64 v : old) insert(v);
     }
-    inline void insert(u64 v) {
+    inline bool insert(u64 v) {
         size_t i = at(v);
         if (epoch[i] != cur) {
             key[i] = v;
             epoch[i] = cur;
-            if (++filled * 2 > key.size()) grow();
+            if (++filled * 2 > mask + 1) grow();
+            return true;
         }
+        return false;
     }
 };
 
@@ -73,9 +101,21 @@ struct ChainWin : Engine {
     vector<int> users[MV], stack_, J, touched, win_;
     int refc[MV] = {}, seenA[MV] = {}, stampA = 0;
     uint8_t inWin[MV] = {};
-    vector<u64> leaves, all, first, avail;
+    vector<u64> leaves, first, avail;
     ValueSet pairs, extra, anewSet, seen, winValues;
-    vector<u64> anew;
+    vector<Operand> all;
+    // One bit per hash bucket. A miss excludes pairs, extra and anewSet.
+    static constexpr int FILTER_BITS = 17;
+    using Filter = array<u64, 1 << (FILTER_BITS - 6)>;
+    Filter baseFilter, extraFilter;
+    static void markValue(Filter& filter, u64 v) {
+        size_t bit = hsh(v) >> (64 - FILTER_BITS);
+        filter[bit >> 6] |= 1ULL << (bit & 63);
+    }
+    bool possible(u64 v) const {
+        size_t bit = hsh(v) >> (64 - FILTER_BITS);
+        return ((baseFilter[bit >> 6] | extraFilter[bit >> 6]) >> (bit & 63)) & 1;
+    }
     size_t nBase = 0;
     ll budget = 0;
     ofstream chainLog;
@@ -113,7 +153,7 @@ struct ChainWin : Engine {
             if (w.slack <= 0) continue;
             ++winTotal;
             rebuildSum += (ll)w.rebuild.size();
-            buildLeaves(w);
+            collectLeaves(w);
             vector<u64> xs;
             int covered = 0;
             for (int r : w.rebuild) {
@@ -222,13 +262,13 @@ struct ChainWin : Engine {
 
     void buildWindows() {
         windows.clear();
-        vector<int> seeds;
+        vector<int> seeds, cluster, removed, rebuild;
         for (int w : sc.seq)
             if (!isS[w] && !isT[w] && users[w].size() >= 1 && users[w].size() <= 8) seeds.push_back(w);
         if (seeds.empty()) return;
         for (int attempt = 0; attempt < 32; ++attempt) {
             int seed = seeds[rng(seeds.size())];
-            vector<int> cluster = {seed};
+            cluster.assign(1, seed);
             // Extend with helpers that share a consumer with the cluster.
             for (int e = 0; e < 4 && (int)cluster.size() < 4; ++e) {
                 int baseSlot = cluster[rng(cluster.size())];
@@ -252,7 +292,7 @@ struct ChainWin : Engine {
             // every use dies with the cut are removed and keep propagating;
             // required values and values with outside consumers are restored.
             for (int x : cluster) { inWin[x] = 1; J.push_back(x); }
-            vector<int> removed(cluster);
+            removed = cluster;
             for (size_t h = 0; h < J.size(); ++h) {
                 int x = J[h];
                 if (std::count(removed.begin(), removed.end(), x)) {
@@ -271,7 +311,7 @@ struct ChainWin : Engine {
             }
             // Split: removed values are those nothing outside the cut uses;
             // everything else in the cut is restored by the beam.
-            vector<int> rebuild;
+            rebuild.clear();
             for (int x : J) {
                 bool needed = isT[x];
                 for (int u : users[x]) if (!inWin[u]) { needed = true; break; }
@@ -282,95 +322,97 @@ struct ChainWin : Engine {
             }), removed.end());
             int slack = (int)removed.size();
             if (slack >= 1 && slack <= 24 && (int)rebuild.size() <= MAX_REBUILD) {
-                Window win;
-                win.rebuild = rebuild;
-                win.removed = removed;
-                win.slack = slack;
-                windows.push_back(win);
+                windows.push_back({rebuild, removed, slack});
             }
             for (int x : J) inWin[x] = 0;
             J.clear();
         }
     }
 
-    void buildLeaves(const Window& win) {
+    void collectLeaves(const Window& win) {
         for (int x : J) inWin[x] = 0;
         J.clear();
         for (int v : win.removed) inWin[v] = 1;
         for (int v : win.rebuild) inWin[v] = 1;
         leaves.clear();
         for (int i = 0; i < nal; ++i) if (!inWin[al[i]]) leaves.push_back(av[i]);
+    }
+
+    void buildLeaves(const Window& win) {
+        collectLeaves(win);
         nBase = leaves.size();
-        pairs.reset(size_t(nBase) * (nBase + 1) * 5 / 2 + 64);
+        all.clear();
+        all.reserve(nBase + 32);
+        for (u64 v : leaves) all.emplace_back(v, L);
+        baseFilter.fill(0);
+        pairs.reset(nBase * (nBase + 1) + 64);
         winValues.reset(256);
         for (int v : win.removed) winValues.insert(val[v]);
         for (size_t i = 0; i < leaves.size(); ++i)
             for (size_t j = 0; j <= i; ++j)
-                ops(leaves[i], leaves[j], L, [&](u64 v) { if (look(v) < 0) pairs.insert(v); });
+                all[j].apply(leaves[i], all[i].divisor, L, [&](u64 v) {
+                    if (look(v) < 0 && pairs.insert(v)) markValue(baseFilter, v);
+                });
     }
 
     // Values available for reuse: new helpers plus already recovered targets.
     void setAvail(const vector<u64>& values) {
-        anew = values;
+        all.erase(all.begin() + nBase, all.end());
+        extraFilter.fill(0);
         anewSet.reset(64);
-        for (u64 v : values) anewSet.insert(v);
-        extra.reset(values.size() * (nBase + values.size()) * 5 + 64);
-        auto add = [&](u64 v) { if (look(v) < 0 && !anewSet.has(v)) extra.insert(v); };
-        for (size_t i = 0; i < values.size(); ++i) {
-            for (size_t j = 0; j < nBase; ++j) ops(values[i], leaves[j], L, add);
-            for (size_t j = 0; j <= i; ++j) ops(values[i], values[j], L, add);
+        for (u64 v : values) {
+            all.emplace_back(v, L);
+            anewSet.insert(v);
+            markValue(extraFilter, v);
         }
-        all = leaves;
-        all.insert(all.end(), values.begin(), values.end());
-    }
-    void clearAvail() {
-        anew.clear();
-        anewSet.reset(64);
-        extra.reset(64);
-        all = leaves;
+        extra.reset(values.size() * (nBase + values.size()) * 5 + 64);
+        auto add = [&](u64 v) {
+            if (look(v) < 0 && !anewSet.has(v) && extra.insert(v)) markValue(extraFilter, v);
+        };
+        for (size_t i = nBase; i < all.size(); ++i)
+            for (size_t j = 0; j <= i; ++j)
+                all[j].apply(all[i].value, all[i].divisor, L, add);
     }
 
     // Chains of the shape target = ((s op c) op b) op a, with y = z op b:
     // s is one step from a pair of available values, z and y are the new ones.
     void gen(u64 target, const vector<u64>& firstList, int cap, vector<Cand>& out) {
         int baseCount = (int)out.size();
-        bool fresh = !anew.empty();
+        bool fresh = all.size() > nBase;
         auto isNew = [&](u64 v) { return look(v) < 0 && !anewSet.has(v); };
         auto pairOK = [&](u64 v) { return pairs.has(v) || (fresh && extra.has(v)); };
         auto add = [&](vector<u64> values, bool reuse) {
             sort(values.begin(), values.end());
             u64 h = 0;
             for (u64 v : values) h = (h ^ hsh(v)) * 0x100000001B3ULL;
-            size_t slot = seen.at(h);
-            if (seen.epoch[slot] == seen.cur) return;
-            seen.key[slot] = h;
-            seen.epoch[slot] = seen.cur;
+            if (!seen.insert(h)) return;
             out.push_back({move(values), reuse, rng(1ULL << 62)});
         };
         auto room = [&]() { return (int)out.size() - baseCount < cap; };
         auto emit = [&](u64 z, u64 y, bool reuse) {
+            if (!possible(z)) return;
             if (pairOK(z)) add({z, y}, reuse);
             else if (anewSet.has(z)) add({y}, true);
         };
         auto level3 = [&](u64 y, bool fa) {
+            Divisor dy(y);
             for (size_t bi = 0; bi < all.size() && budget > 0; ++bi) {
-                u64 b = all[bi];
-                ops(y, b, L, [&](u64 z) {
+                all[bi].apply(y, dy, L, [&](u64 z) {
                     if (--budget <= 0 || z == y) return;
                     emit(z, y, fa || bi >= nBase);
                 });
             }
         };
         auto level4 = [&](u64 y, bool fa) {
+            Divisor dy(y);
             for (size_t bi = 0; bi < all.size() && budget > 0; ++bi) {
-                u64 b = all[bi];
-                ops(y, b, L, [&](u64 z) {
+                all[bi].apply(y, dy, L, [&](u64 z) {
                     if (budget <= 0 || z == y || !isNew(z)) return;
+                    Divisor dz(z);
                     for (size_t ci = 0; ci < all.size() && budget > 0; ++ci) {
-                        u64 c = all[ci];
-                        ops(z, c, L, [&](u64 s) {
+                        all[ci].apply(z, dz, L, [&](u64 s) {
                             if (--budget <= 0 || s == z || s == y) return;
-                            if (pairOK(s) || anewSet.has(s)) add({s, z, y}, fa || bi >= nBase || ci >= nBase);
+                            if (possible(s) && (pairOK(s) || anewSet.has(s))) add({s, z, y}, fa || bi >= nBase || ci >= nBase);
                         });
                     }
                 });
@@ -382,9 +424,9 @@ struct ChainWin : Engine {
         auto addEmpty = [&]() { if (!direct) { direct = true; add({}, true); } };
         // Full scan for a zero-cost recovery: the target may already follow
         // from two values that survive the window.
-        for (u64 a : all) {
+        for (const Operand& a : all) {
             bool stop = false;
-            ops(target, a, L, [&](u64 y) {
+            ops(target, a.value, L, [&](u64 y) {
                 if ((look(y) >= 0 && !winValues.has(y)) || anewSet.has(y)) { addEmpty(); stop = true; }
             });
             if (stop) return;
@@ -520,9 +562,10 @@ struct ChainWin : Engine {
         ++stWinOk;
         buildLeaves(win);
         buildKeep(win);
-        clearAvail();
             // Beam over coverage levels; states of equal coverage keep the
             // cheapest helper sets, the beam keeps the best few per level.
+            vector<int> unc;
+            vector<u64> more;
             beam.assign(1, BState());
             double beamEnd = min(deadline, now() + 0.25);
             bool timedOut = false;
@@ -531,16 +574,16 @@ struct ChainWin : Engine {
                 for (const BState& st : beam) {
                     // Order the uncovered targets: recovered neighbours first,
                     // then random; at most TRIES of them per state.
-                    vector<int> unc;
+                    unc.clear();
                     for (size_t i = 0; i < win.rebuild.size(); ++i)
                         if (!(st.covered >> i & 1)) unc.push_back((int)i);
                     for (size_t i = 1; i < unc.size(); ++i) swap(unc[i], unc[i + rng(unc.size() - i)]);
+                    avail = st.helpers;
+                    avail.insert(avail.end(), st.recovered.begin(), st.recovered.end());
+                    setAvail(avail);
                     int tried = 0;
                     for (int idx : unc) {
                         if (tried >= TRIES || now() > beamEnd) { timedOut = now() > beamEnd; break; }
-                        avail = st.helpers;
-                        avail.insert(avail.end(), st.recovered.begin(), st.recovered.end());
-                        setAvail(avail);
                         first = st.recovered;
                         // The kept operand of the original definition is the
                         // best hint for re-parenting the value.
@@ -551,7 +594,6 @@ struct ChainWin : Engine {
                                 if (look(o) >= 0 && !winValues.has(o) && !anewSet.has(o) &&
                                     std::count(first.begin(), first.end(), o) == 0)
                                     first.push_back(o);
-                        vector<u64> more;
                         pickLeaves(16, more);
                         first.insert(first.end(), more.begin(), more.end());
                         frags.clear();
@@ -624,7 +666,6 @@ struct ChainWin : Engine {
                 beam.swap(next);
                 if (timedOut) break;
             }
-            clearAvail();
             fulls.clear();
             for (const BState& st : beam) {
                 unsigned full = (1u << win.rebuild.size()) - 1;
@@ -643,9 +684,7 @@ struct ChainWin : Engine {
             }
             sort(fulls.begin(), fulls.end(), [](const BState& x, const BState& y) { return x.helpers.size() < y.helpers.size(); });
             for (size_t k = 0; k < fulls.size() && (int)k < MAX_EVAL; ++k) {
-                setAvail(fulls[k].helpers);
                 bool ok = evaluate(win, fulls[k].helpers);
-                clearAvail();
                 if (!ok) continue;
                 ++stEval;
                 int len = cost();
