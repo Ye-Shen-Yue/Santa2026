@@ -4,6 +4,10 @@
 // deterministic attempt budget (used for equivalence tests).
 #include <bit>
 #include <cstdlib>
+#if defined(__AVX512DQ__) && defined(__AVX512F__)
+#include <immintrin.h>
+#define REBUILD_SIMD
+#endif
 using Program = vector<array<int, 4>>;
 using Wide = unsigned __int128;
 static long long MAX_ATTEMPTS = 0;
@@ -29,8 +33,8 @@ static inline DivMagic makeMagic(u64 a) {
     if (a > 1) {
         uint8_t s = (uint8_t)__builtin_ctzll(a);
         u64 m = a >> s;
-        u64 inv = m;  // 3 bits correct; each Newton step doubles precision (>= 64 bits after 5)
-        for (int k = 0; k < 5; ++k) inv *= 2ULL - m * inv;
+        u64 inv = (3 * m) ^ 2ULL;  // Five correct bits for odd m, then double each step.
+        for (int k = 0; k < 4; ++k) inv *= 2ULL - m * inv;
         return {inv, s};
     }
     return {1, 0};
@@ -52,12 +56,12 @@ template<class F> inline void operands(u64 x, u64 a, u64 limit, const DivMagic& 
     if (x > a && a > 1) { u64 q; if (exactDiv(x, a, dm_a, q)) visit(q); }
     if (a > x && x > 1) { u64 q; if (exactDiv(a, x, dm_x, q)) visit(q); }
 }
-// Dynamic second operand: 128-bit multiply bound instead of a division.
-template<class F> inline void operandsW(u64 x, u64 a, u64 limit, const DivMagic& dm_x, const DivMagic& dm_a, F visit) {
+// One-use second operand: use a wide product and divmod instead of building an inverse.
+template<class F> inline void operandsW(u64 x, u64 a, u64 limit, const DivMagic& dm_x, F visit) {
     if (x != a) visit(x > a ? x - a : a - x);
     if (x + a <= limit) visit(x + a);
     if (a > 1 && x > 1 && Wide(x) * a <= limit) visit(x * a);
-    if (x > a && a > 1) { u64 q; if (exactDiv(x, a, dm_a, q)) visit(q); }
+    if (x > a && a > 1 && x % a == 0) visit(x / a);
     if (a > x && x > 1) { u64 q; if (exactDiv(a, x, dm_x, q)) visit(q); }
 }
 
@@ -70,6 +74,7 @@ struct Search : Engine {
     vector<int> users[MV];
     vector<int> cuts[MV];
     bool blocked[MV];
+    static constexpr size_t MAX_LEAVES = 280;
     vector<u64> leaves, singles;
     vector<DivMagic> leafM;
     vector<u64> leafLim;
@@ -87,10 +92,12 @@ struct Search : Engine {
     BloomBlock bloom[BLOOM_BLOCKS];
     uint32_t bloomEpoch[BLOOM_BLOCKS] = {};
     uint32_t curBloomEpoch = 1;
-    int bloomOwner = 0;  // 0 none, 1 base dict, 2 legacy per-root table
-    // L1-resident 32 KB first-level filter (2-bit Bloom) for base dict.
-    static constexpr uint32_t L1_WORDS = 4096;
-    u64 l1[L1_WORDS];
+    // One word per probe, with two bits from disjoint hash fields.
+    static constexpr int FILTER_BITS = 15;
+    alignas(64) u64 pairFilter[1 << FILTER_BITS];
+#ifdef REBUILD_SIMD
+    u64 leafInv[MAX_LEAVES], leafShift[MAX_LEAVES];
+#endif
 
     static inline u64 fastHash(u64 x) {
         x *= 0x9E3779B97F4A7C15ULL;
@@ -99,24 +106,11 @@ struct Search : Engine {
     }
     inline void bloomClear() {
         if (++curBloomEpoch == 0) { memset(bloomEpoch, 0, sizeof(bloomEpoch)); curBloomEpoch = 1; }
-        bloomOwner = 0;
-    }
-    inline void bloomClearPlain() {
-        memset(bloom, 0, sizeof(bloom));
-        bloomOwner = 0;
     }
     inline void bloomInsert(u64 v) {
         u64 h = fastHash(v);
         uint32_t b = (uint32_t)((h >> 52) & (BLOOM_BLOCKS - 1));
         if (bloomEpoch[b] != curBloomEpoch) { memset(&bloom[b], 0, 64); bloomEpoch[b] = curBloomEpoch; }
-        bloom[b].w[(h >> 0) & 7] |= 1ULL << ((h >> 3) & 63);
-        bloom[b].w[(h >> 9) & 7] |= 1ULL << ((h >> 12) & 63);
-        bloom[b].w[(h >> 18) & 7] |= 1ULL << ((h >> 21) & 63);
-        bloom[b].w[(h >> 27) & 7] |= 1ULL << ((h >> 30) & 63);
-    }
-    inline void bloomInsertPlain(u64 v) {
-        u64 h = fastHash(v);
-        uint32_t b = (uint32_t)((h >> 52) & (BLOOM_BLOCKS - 1));
         bloom[b].w[(h >> 0) & 7] |= 1ULL << ((h >> 3) & 63);
         bloom[b].w[(h >> 9) & 7] |= 1ULL << ((h >> 12) & 63);
         bloom[b].w[(h >> 18) & 7] |= 1ULL << ((h >> 21) & 63);
@@ -131,25 +125,12 @@ struct Search : Engine {
                  (bloom[b].w[(h >> 18) & 7] >> ((h >> 21) & 63)) &
                  (bloom[b].w[(h >> 27) & 7] >> ((h >> 30) & 63))) & 1ULL) != 0;
     }
-    inline bool bloomMayContainPlain(u64 v) const {
-        u64 h = fastHash(v);
-        return bloomMayContainPlainH(h);
+    static u64 filterMask(u64 h) {
+        return (1ULL << ((h >> 32) & 63)) | (1ULL << ((h >> 38) & 63));
     }
-    inline bool bloomMayContainPlainH(u64 h) const {
-        uint32_t b = (uint32_t)((h >> 52) & (BLOOM_BLOCKS - 1));
-        return (((bloom[b].w[(h >> 0) & 7] >> ((h >> 3) & 63)) &
-                 (bloom[b].w[(h >> 9) & 7] >> ((h >> 12) & 63)) &
-                 (bloom[b].w[(h >> 18) & 7] >> ((h >> 21) & 63)) &
-                 (bloom[b].w[(h >> 27) & 7] >> ((h >> 30) & 63))) & 1ULL) != 0;
-    }
-    inline void l1Insert(u64 h) {
-        uint32_t p1 = (uint32_t)(h & 0x3FFFF), p2 = (uint32_t)((h >> 18) & 0x3FFFF);
-        l1[p1 >> 6] |= 1ULL << (p1 & 63);
-        l1[p2 >> 6] |= 1ULL << (p2 & 63);
-    }
-    inline bool l1MayContain(u64 h) const {
-        uint32_t p1 = (uint32_t)(h & 0x3FFFF), p2 = (uint32_t)((h >> 18) & 0x3FFFF);
-        return (((l1[p1 >> 6] >> (p1 & 63)) & (l1[p2 >> 6] >> (p2 & 63))) & 1ULL) != 0;
+    void insertPair(u64 v) {
+        u64 h = hsh(v);
+        pairFilter[h >> (64 - FILTER_BITS)] |= filterMask(h);
     }
 
     void ensureTable(int bits) {
@@ -171,9 +152,8 @@ struct Search : Engine {
     }
     bool pairValue(u64 v) {
         if (useBase) {
-            u64 h = fastHash(v);
-            if (!l1MayContain(h)) return false;
-            if (!bloomMayContainPlainH(h)) return false;
+            u64 h = hsh(v), mask = filterMask(h);
+            if ((pairFilter[h >> (64 - FILTER_BITS)] & mask) != mask) return false;
             return basePairValue(v);
         }
         if (!bloomMayContain(v)) return false;
@@ -203,13 +183,13 @@ struct Search : Engine {
     }
     bool baseSourceValid(int a, int b) const { return !bblocked[a] && !bblocked[b]; }
     bool baseFallback(u64 v) const {
+        DivMagic dmV = makeMagic(v);
         for (int i = 0; i < nal; ++i) {
             int s = al[i];
             if (blocked[s]) continue;
             u64 a = av[i];
-            DivMagic dmV = makeMagic(v), dmA = makeMagic(a);
             bool found = false;
-            operandsW(v, a, L, dmV, dmA, [&](u64 b) {
+            operandsW(v, a, L, dmV, [&](u64 b) {
                 if (found) return;
                 int sb = look(b);
                 if (sb >= 0 && !blocked[sb]) found = true;
@@ -230,16 +210,6 @@ struct Search : Engine {
         if (bhashEpoch[i] != bhashCur) return false;
         return baseEntryValid(bentries[bhash[i]]);
     }
-    void rebuildBaseBloom() {
-        bloomClearPlain();
-        memset(l1, 0, sizeof(l1));
-        for (const auto& e : bentries) {
-            u64 h = fastHash(e.val);
-            bloomInsertPlain(e.val);
-            l1Insert(h);
-        }
-        bloomOwner = 1;
-    }
     void buildBaseDict() {
         bvals.assign(av, av + nal);
         int bits = 8;
@@ -251,8 +221,7 @@ struct Search : Engine {
         if (++bhashCur == 0) { fill(bhashEpoch.begin(), bhashEpoch.end(), 0); bhashCur = 1; }
         bentries.clear();
         bblocked.assign(bvals.size(), 0);
-        bloomClearPlain();
-        memset(l1, 0, sizeof(l1));
+        fill_n(pairFilter, 1 << FILTER_BITS, 0ULL);
         int n = (int)bvals.size();
         vector<DivMagic> m(n);
         bvalsLim.resize(n);
@@ -268,8 +237,7 @@ struct Search : Engine {
                         bentries.push_back({v, (uint16_t)i, (uint16_t)j, 0, 0, 1, 0});
                         bhash[slot] = idx;
                         bhashEpoch[slot] = bhashCur;
-                        bloomInsertPlain(v);
-                        l1Insert(fastHash(v));
+                        insertPair(v);
                     } else {
                         BaseEntry& e = bentries[bhash[slot]];
                         if ((e.s1a == i && e.s1b == j) || (e.nsrc > 1 && e.s2a == i && e.s2b == j)) return;
@@ -279,7 +247,6 @@ struct Search : Engine {
                 });
             }
         }
-        bloomOwner = 1;
         baseValid = true;
     }
     bool pickBaseSingle(u64& out) {
@@ -298,48 +265,64 @@ struct Search : Engine {
         PROF_DECL(tp);
         packTrials++;
         int degree[MV] = {}, need[MV] = {};
-        vector<int> order;
+        int order[MV], position[MV];
+        fill_n(position, MV, -1);
+        u64 available[(MV + 63) / 64] = {};
         for (int x : sc.seq) {
             degree[sc.da[x]]++;
             degree[sc.db[x]]++;
         }
         int n = (int)sc.seq.size();
-        if ((int)order.capacity() < n) order.reserve(n);
+        for (int i = 0; i < n; ++i) {
+            int x = sc.seq[i];
+            position[x] = i;
+            if (!degree[x]) available[i / 64] |= 1ULL << (i % 64);
+        }
+        // Starting values are outside sc.seq and never enter the ready set.
+        auto toggle = [&](int x) {
+            int i = position[x];
+            available[i / 64] ^= 1ULL << (i % 64);
+        };
         if (readyPool.size() < (size_t)n * (n + 1)) readyPool.resize((size_t)n * (n + 1));
         int budget = 30000;
-        auto dfs = [&](auto& self, int live) -> bool {
-            if ((int)order.size() == n) return true;
+        auto dfs = [&](auto& self, int live, int depth) -> bool {
+            if (depth == n) return true;
             if (--budget < 0) return false;
-            pair<int, int>* ready = readyPool.data() + order.size() * (size_t)n;
+            pair<int, int>* ready = readyPool.data() + depth * (size_t)n;
             int cnt = 0;
-            for (int i = n - 1; i >= 0; --i) {
-                int x = sc.seq[i];
-                if (degree[x] || live + !need[x] > P.regs) continue;
-                int a = sc.da[x], b = sc.db[x];
-                int delta = !need[a] + (a != b && !need[b]) - bool(need[x]);
-                if (live + delta <= P.regs) ready[cnt++] = {delta * MV - i, x};
+            for (int word = 0; word * 64 < n; ++word) {
+                for (u64 bits = available[word]; bits; bits &= bits - 1) {
+                    int i = word * 64 + __builtin_ctzll(bits);
+                    int x = sc.seq[i];
+                    if (live + !need[x] > P.regs) continue;
+                    int a = sc.da[x], b = sc.db[x];
+                    int delta = !need[a] + (a != b && !need[b]) - bool(need[x]);
+                    if (live + delta <= P.regs) ready[cnt++] = {delta * MV - i, x};
+                }
             }
             sort(ready, ready + cnt);
             for (int k = 0; k < cnt; ++k) {
                 int x = ready[k].second, a = sc.da[x], b = sc.db[x];
                 int next = live - bool(need[x]);
-                degree[x] = -1;
+                toggle(x);
                 for (int v : {a, b}) {
-                    --degree[v];
+                    if (--degree[v] == 0 && position[v] >= 0) toggle(v);
                     if (!need[v]++) ++next;
                 }
-                order.push_back(x);
-                if (self(self, next)) return true;
-                order.pop_back();
-                for (int v : {a, b}) { ++degree[v]; --need[v]; }
-                degree[x] = 0;
+                order[n - 1 - depth] = x;
+                if (self(self, next, depth + 1)) return true;
+                for (int v : {a, b}) {
+                    if (degree[v]++ == 0 && position[v] >= 0) toggle(v);
+                    --need[v];
+                }
+                toggle(x);
                 if (budget < 0) return false;
             }
             return false;
         };
         auto finish = [&](bool ok) { PROF_ADD(profPack, tp); return ok; };
-        if (!dfs(dfs, 0)) return finish(false);
-        sc.seq.assign(order.rbegin(), order.rend());
+        if (!dfs(dfs, 0, 0)) return finish(false);
+        sc.seq.assign(order, order + n);
         if (overflow(P.regs) || !emitSchedule(output)) return finish(false);
         rescues++;
         return finish(true);
@@ -380,11 +363,18 @@ struct Search : Engine {
         for (int i = 0; i < nal; ++i) if (!blocked[al[i]]) leaves.push_back(av[i]);
         // Sample the large practice controls to bound memory per worker.
         for (size_t n = leaves.size(); n > 1; --n) swap(leaves[n-1], leaves[rng(n)]);
-        leavesTruncated = leaves.size() > 280;
-        if (leavesTruncated) leaves.resize(280);
+        leavesTruncated = leaves.size() > MAX_LEAVES;
+        if (leavesTruncated) leaves.resize(MAX_LEAVES);
         leafM.resize(leaves.size());
         leafLim.resize(leaves.size());
-        for (size_t i = 0; i < leaves.size(); ++i) { leafM[i] = makeMagic(leaves[i]); leafLim[i] = L / leaves[i]; }
+        for (size_t i = 0; i < leaves.size(); ++i) {
+            leafM[i] = makeMagic(leaves[i]);
+            leafLim[i] = L / leaves[i];
+#ifdef REBUILD_SIMD
+            leafInv[i] = leafM[i].m_inv;
+            leafShift[i] = leafM[i].shift;
+#endif
+        }
     }
 
     void legacyBuildTable() {
@@ -407,7 +397,6 @@ struct Search : Engine {
                 });
             }
         }
-        bloomOwner = 2;
     }
 
     void auditBase(int root) {
@@ -434,7 +423,6 @@ struct Search : Engine {
              << " mismatches=" << mis << " audits=" << auditCount << " totalEntries=" << auditEntries
              << " totalMismatch=" << auditMismatch << '\n';
         useBase = true;
-        rebuildBaseBloom();
 #endif
     }
 
@@ -442,7 +430,6 @@ struct Search : Engine {
         rootSetup(root);
         if (FORCE_LEGACY || leavesTruncated) { legacyBuildTable(); return; }
         useBase = true;
-        if (bloomOwner != 1) rebuildBaseBloom();
         for (int i = 0; i < (int)bvals.size(); ++i) {
             int s = look(bvals[i]);
             bblocked[i] = (s >= 0 && blocked[s]) ? 1 : 0;
@@ -468,6 +455,67 @@ struct Search : Engine {
     vector<Branch> branches;
     vector<uint32_t> branchEpoch;
     uint32_t branchCur = 1;
+
+#ifdef REBUILD_SIMD
+    __mmask8 filterPairs(__m512i values, __mmask8 valid) const {
+        const auto hash = _mm512_mullo_epi64(values, _mm512_set1_epi64(hsh(1)));
+        const auto index = _mm512_srli_epi64(hash, 64 - FILTER_BITS);
+        const auto words = _mm512_mask_i64gather_epi64(_mm512_setzero_si512(), valid, index, pairFilter, 8);
+        const auto one = _mm512_set1_epi64(1);
+        const auto first = _mm512_rolv_epi64(one, _mm512_srli_epi64(hash, 32));
+        const auto second = _mm512_rolv_epi64(one, _mm512_srli_epi64(hash, 38));
+        const auto mask = _mm512_or_si512(first, second);
+        return _mm512_cmpeq_epi64_mask(_mm512_and_si512(words, mask), mask);
+    }
+
+    // Screen eight leaves together. Replay surviving lanes through scalar operands
+    // in increasing order to preserve duplicates and reservoir sampling order.
+    template<class F> size_t hornerBatch(u64 z, DivMagic dmZ, F visit) {
+        const auto x = _mm512_set1_epi64(z);
+        const auto limit = _mm512_set1_epi64(L);
+        const auto one = _mm512_set1_epi64(1);
+        const auto limZ = _mm512_set1_epi64(L / z);
+        size_t i = 0;
+        for (; i + 8 <= leaves.size(); i += 8) {
+            const auto a = _mm512_loadu_si512(leaves.data() + i);
+            const auto limA = _mm512_loadu_si512(leafLim.data() + i);
+            const auto smaller = _mm512_min_epu64(x, a);
+            const auto larger = _mm512_max_epu64(x, a);
+            const auto diff = _mm512_sub_epi64(larger, smaller);
+            const auto sum = _mm512_add_epi64(x, a);
+            unsigned pending = filterPairs(diff, 0xff);
+            pending |= filterPairs(sum, _mm512_cmple_epu64_mask(sum, limit));
+            const auto nontrivial = _mm512_cmpgt_epu64_mask(smaller, one);
+            const auto multiply = nontrivial & _mm512_cmple_epu64_mask(x, limA);
+            if (multiply) pending |= filterPairs(_mm512_mullo_epi64(x, a), multiply);
+
+            // An exact quotient cannot exceed L / divisor. Scalar replay checks
+            // divisibility, so even a spurious small rotated quotient is safe.
+            const auto reverse = _mm512_cmpgt_epu64_mask(a, x);
+            const auto inv = _mm512_mask_set1_epi64(_mm512_loadu_si512(leafInv + i), reverse, dmZ.m_inv);
+            const auto shift = _mm512_mask_set1_epi64(_mm512_loadu_si512(leafShift + i), reverse, dmZ.shift);
+            const auto q = _mm512_rorv_epi64(_mm512_mullo_epi64(larger, inv), shift);
+            const auto bound = _mm512_mask_mov_epi64(limA, reverse, limZ);
+            pending |= nontrivial & _mm512_cmple_epu64_mask(q, bound);
+#ifdef PROFILE
+            if (AUDIT_BASE) {
+                for (unsigned skipped = pending ^ 0xff; skipped; skipped &= skipped - 1) {
+                    size_t j = i + __builtin_ctz(skipped);
+                    operands(z, leaves[j], L, dmZ, leafM[j], leafLim[j], [&](u64 s) {
+                        if (basePairValue(s)) throw runtime_error("Horner filter false negative");
+                    });
+                }
+            }
+#endif
+            while (pending) {
+                size_t j = i + __builtin_ctz(pending);
+                operands(z, leaves[j], L, dmZ, leafM[j], leafLim[j], visit);
+                pending &= pending - 1;
+            }
+        }
+        return i;
+    }
+#endif
 
     Proposal propose(int root, int limit, int effort) {
         Proposal pick;
@@ -499,10 +547,15 @@ struct Search : Engine {
                         if (pairValue(z)) offer(SHAPE_HORNER3, {z, y});
                         if (limit < 3 || !newValue(z)) return;
                         DivMagic dmZ = makeMagic(z);
-                        for (size_t ci = 0; ci < leaves.size(); ++ci) {
-                            operands(z, leaves[ci], L, dmZ, leafM[ci], leafLim[ci], [&](u64 s) {
-                                if (pairValue(s)) offer(SHAPE_HORNER4, {s, z, y});
-                            });
+                        auto check = [&](u64 s) {
+                            if (pairValue(s)) offer(SHAPE_HORNER4, {s, z, y});
+                        };
+                        size_t ci = 0;
+#ifdef REBUILD_SIMD
+                        if (useBase) ci = hornerBatch(z, dmZ, check);
+#endif
+                        for (; ci < leaves.size(); ++ci) {
+                            operands(z, leaves[ci], L, dmZ, leafM[ci], leafLim[ci], check);
                         }
                     });
                 }
@@ -516,8 +569,10 @@ struct Search : Engine {
         // branches exactly, so both halves of the split can change together.
         int bits = effort > 10 ? 19 : 16;
         size_t needB = size_t(1) << bits;
-        if (branches.size() < needB) { branches.resize(needB); branchEpoch.assign(needB, 0); branchCur = 1; }
-        if (++branchCur == 0) { fill(branchEpoch.begin(), branchEpoch.end(), 0); branchCur = 1; }
+        if (limit >= 4) {
+            if (branches.size() < needB) { branches.resize(needB); branchEpoch.assign(needB, 0); branchCur = 1; }
+            if (++branchCur == 0) { fill(branchEpoch.begin(), branchEpoch.end(), 0); branchCur = 1; }
+        }
         size_t singlePool = useBase ? baseSingles.size() : singles.size();
         int samples = min<int>((int)(singlePool * leaves.size()), (1 << bits) / 4);
         for (int i = 0; i < samples && pick.ties < 40; ++i) {
@@ -527,8 +582,7 @@ struct Search : Engine {
             DivMagic dmS = makeMagic(s);
             operands(s, a, L, dmS, leafM[ai], leafLim[ai], [&](u64 d) {
                 if (!newValue(d) || d == s) return;
-                DivMagic dmD = makeMagic(d);
-                operandsW(target, d, L, dmTarget, dmD, [&](u64 e) {
+                operandsW(target, d, L, dmTarget, [&](u64 e) {
                     if (pairValue(e)) offer(SHAPE_SPLIT21, {s, d, e});
                     if (limit >= 4) {
                         size_t bi = hsh(e) >> (64 - bits);
@@ -536,9 +590,12 @@ struct Search : Engine {
                             offer(SHAPE_SPLIT22, {s, d, branches[bi].first, e});
                     }
                 });
-                size_t bd = hsh(d) >> (64 - bits);
-                branches[bd] = {d, s};
-                branchEpoch[bd] = branchCur;
+                // limit can only decrease, so no future split22 can read this slot at 3.
+                if (limit >= 4) {
+                    size_t bd = hsh(d) >> (64 - bits);
+                    branches[bd] = {d, s};
+                    branchEpoch[bd] = branchCur;
+                }
             });
         }
         PROF_ADD(profSplit, ts);
