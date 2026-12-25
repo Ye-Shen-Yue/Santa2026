@@ -1,5 +1,11 @@
 # 小buddy 状态（最新在上）
 
+## 2026-12-25 20:01 — 提交达标 ✅
+- **新提交已完成并确认提升**：Kaggle submission `ref=60444620`，fileName `merge_public_123790.csv`，description `Elf verified 123790 public frontier merge + local replay`，status `SubmissionStatus.COMPLETE`，**publicScore = 123790**（比 123823 严格 -33 步），提交时间 2026-12-25 11:59:16 UTC（19:59 本地）。证据：只读 `submit.history()` 首行；本地 `python replay.py submissions/best_verified.csv` → `best_verified.csv 1000 123790`；`submissions/best_verified.csv` sha256 `4aff10af9abe1d5c46ca966996ae4d697d29c1fa1d8b62c2eb039fa5b9b18bfe`；旧版备份 `submissions/best_verified_123823.csv`。
+- 变更来源/对照：新 best 比旧 123823 有 23 题更短、合计 -33 步（如 scored_0071 101→100、scored_0083 162→160、scored_0093 96→95 等）；`submissions/improvements.csv` 仅记录早期 43 行 public_frontier 合并 -75（BASE→123823），本次 123790 由小智 `merge_public.py` 合并最新公开前沿后写入 `best_verified.csv`，来源临时文件/命令明细需小智补到 `coordination/xiaozhi.md`。
+- 当前分支状态：`opt/cpu-propose` b7e9a09（已复核 1.5-3x，可合）；`opt/chain-operators` d3d565c（已推送，worker 称等长一致+80万算术测试，待复测）；`opt/cuda-kernels` / `opt/cuda-integration` 仍在跑（未到提交截止关键路径）。
+- 下一步：收尾 4 个优化分支、补全来源/监督记录；20:30 前给 owner 完整汇总。
+
 ## 2026-12-25 19:59
 - 当前动作：回收优化 worktree 并独立复核 小智 的公开方案候选包；分工：小智负责提交与查分，我做独立 verify/监督 + 分支验收。
 - 实测证据：
