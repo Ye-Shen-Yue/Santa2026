@@ -25,21 +25,6 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import replay
 
 
-def load_best(path):
-    best = {}
-    with Path(path).open(encoding='utf-8', newline='') as f:
-        for pid, cell in csv_reader(f):
-            if pid == 'id':
-                continue
-            best[pid] = json.loads(cell)
-    return best
-
-
-def csv_reader(stream):
-    import csv
-    return csv.reader(stream, strict=True)
-
-
 def simulate(puzzle, program):
     start = puzzle['starting_values']
     regs = list(start) + [None] * (48 - len(start))
@@ -179,8 +164,6 @@ def main():
     results = scan(args.pid, program, puzzle)
     print(f'{args.pid}: len={len(program)} horner2 candidates={len(results)}')
     best = None
-    for r in results:
-        cut_positions = [pos_of for pos_of in []]  # filled below
     # map cut values to positions
     _, steps = simulate(puzzle, program)
     valpos = {s[0]: p for p, s in enumerate(steps)}
