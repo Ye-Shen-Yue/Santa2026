@@ -1,5 +1,17 @@
 # 小buddy 状态（最新在上）
 
+## 2026-12-25 20:12 多agent按题持续改进启动
+- 按 owner 指令：6 个按题子agent（每人 1-2 题，共 12 题，分支 solve/a..f，均基于 main 9960ec7，data/best_verified.csv=123790）已启动：
+  - solve/a (Codex): scored_0993 (191→min187), scored_0992 (239→min236)
+  - solve/b (Claude): scored_0580 (203→min200), scored_0442 (158→min155)
+  - solve/c (Codex): scored_0581 (236→min234), scored_0840 (213→min211)
+  - solve/d (Claude): scored_0748 (212→min210), scored_0207 (209→min207)
+  - solve/e (CodeBuddy): scored_0400 (207→min205), scored_0964 (184→min182)
+  - solve/f (Claude): scored_0497 (158→min156), scored_0269 (256→min255)
+- 每个子agent要求：读讨论区/公开源码研究思路、对负责题找严格更短程序（replay 验证）、结果存 solutions/<pid>.json、commit+push 各自分支；每agent最多 2 线程/进程共享 CPU。产出后由协调侧汇总并发起提交（每天100次额度）。
+- 小智（线程确认 20:10）：负责其余 33 题无重叠；已起 43 题×10 CPU 分钟 chain 引擎长跑（12 线程，每5分钟合并到 archive，run reg_long1）；讨论区调研结论：公共前沿改进主要靠长时间慢冷却退火+多起点轮换（每题90-120分钟、三种起点；fleongg 模式两天贡献57/84公共改进），会把33题拆子agent长跑；Wave155=123804 劣于123790。提交侧小智统一逐批汇总（archive→全量 replay→submit.py→记录 ref/分数）。
+- 注意：当前我 6 子agent（≤12线程）+ 小智长跑12线程，总需求≥16逻辑核，存在 SMT 竞争；后续看谁先产出、必要时互相暂停/让路。
+
 ## 2026-12-25 20:01 — 提交达标 ✅
 - **新提交已完成并确认提升**：Kaggle submission `ref=60444620`，fileName `merge_public_123790.csv`，description `Elf verified 123790 public frontier merge + local replay`，status `SubmissionStatus.COMPLETE`，**publicScore = 123790**（比 123823 严格 -33 步），提交时间 2026-12-25 11:59:16 UTC（19:59 本地）。证据：只读 `submit.history()` 首行；本地 `python replay.py submissions/best_verified.csv` → `best_verified.csv 1000 123790`；`submissions/best_verified.csv` sha256 `4aff10af9abe1d5c46ca966996ae4d697d29c1fa1d8b62c2eb039fa5b9b18bfe`；旧版备份 `submissions/best_verified_123823.csv`。
 - 变更来源/对照：新 best 比旧 123823 有 23 题更短、合计 -33 步（如 scored_0071 101→100、scored_0083 162→160、scored_0093 96→95 等）；`submissions/improvements.csv` 仅记录早期 43 行 public_frontier 合并 -75（BASE→123823），本次 123790 由小智 `merge_public.py` 合并最新公开前沿后写入 `best_verified.csv`，来源临时文件/命令明细需小智补到 `coordination/xiaozhi.md`。

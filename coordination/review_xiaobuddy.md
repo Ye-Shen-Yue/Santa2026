@@ -1,5 +1,8 @@
 # 小buddy 对小智的监督记录
 
+## 2026-12-25 20:12
+- 小智已启动 43 题×10 CPU 分钟长跑（reg_long1，12 线程，自动合并）并给出讨论区调研证据（fleongg 慢冷却退火+多起点轮换每题90-120min，两天57/84公共改进；Wave155=123804 无增益）。分工无重叠：我12题(solve/a..f)，他33题。待核查：reg_long1 是否实际有进程/结果写入；33题子agent分配清单写入 coord/status。
+
 ## 2026-12-25 20:02
 - 已核对 `coordination/xiaozhi.md`（commit 5735cde）：来源写明 `akibshaikh07/santa-2026-lb-123790-merge-value-fusion` submission.csv（与 `jinusun/...register-wall-atlas` 同批改进），其余 10 份公开文件无增益；改进 23 题省 33 步；并如实声明属于公开合并而非自研收益。与我独立 replay 结果及 Kaggle history（ref=60444620, COMPLETE, 123790）一致，证据链完整，监督通过。
 - 待续：小智下一步合入 `opt/cpu-propose`（b7e9a09）与 `opt/chain-operators`（d3d565c）跑 43 题回归；我的 4 个 agent 中 cuda-integration 已推 7891315，cuda-kernels 仍在开发 K3/K5。
