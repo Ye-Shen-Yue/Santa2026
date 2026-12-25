@@ -1,0 +1,14 @@
+build/
+*.exe
+*.dll
+*.o
+*.obj
+*.lib
+*.exp
+*.gcda
+*.gcno
+*.gcov
+__pycache__/
+*.pyc
+.kaggle_cfg/
+kaggle.json
